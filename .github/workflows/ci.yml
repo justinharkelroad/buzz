@@ -42,6 +42,8 @@ jobs:
           filters: |
             rust:
               - 'crates/**'
+              - 'docker-compose*.yml'
+              - 'deploy/test-storage/**'
               - 'migrations/**'
               - 'schema/**'
               - 'Cargo.toml'
@@ -830,6 +832,13 @@ jobs:
         with:
           fetch-depth: 2
       - uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+      # Gradle 8.14 does not support the Ubuntu image's new Java 25 default.
+      # The Android project targets Java 17; select the supported installed JDK.
+      - name: Select Java 17 for Android
+        run: |
+          test -x "$JAVA_HOME_17_X64/bin/java"
+          echo "JAVA_HOME=$JAVA_HOME_17_X64" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME_17_X64/bin" >> "$GITHUB_PATH"
       - name: Compute Hermit cache key
         id: hermit-bin-hash
         run: |

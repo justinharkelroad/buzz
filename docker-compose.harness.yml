@@ -42,7 +42,11 @@ services:
       start_period: 5s
 
   minio:
-    image: minio/minio:latest
+    image: buzz-test-minio:source-7aac2a2c5b7c
+    pull_policy: build
+    build:
+      context: ./deploy/test-storage
+      target: server
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: buzz_dev
@@ -60,7 +64,11 @@ services:
       start_period: 10s
 
   minio-init:
-    image: minio/mc:latest
+    image: buzz-test-mc:source-77f82e18b540
+    pull_policy: build
+    build:
+      context: ./deploy/test-storage
+      target: client
     depends_on:
       minio:
         condition: service_healthy
