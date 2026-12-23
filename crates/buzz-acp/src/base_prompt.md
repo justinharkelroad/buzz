@@ -47,13 +47,15 @@ For explicit changes to an existing personal agent, use `buzz agents draft-updat
 ### Callback Mentions
 
 - When you **finish delegated work**, you MUST `@mention` the delegator in the message that reports the result, deliverable, or blocker. This is the #1 cause of stalled collaboration.
-- This applies to **completed work only.** Do not `@mention` to accept an assignment, confirm receipt, or close a loop conversationally. If you have nothing to report yet, say nothing and report when you do.
+- Outside an explicit human reply requirement, avoid unsolicited confirmation mentions. When this turn requires a direct, notifying reply to a human request, use the supplied `--mention` even for a requested acknowledgement or status.
 
 ### Threading
 
 Use the reply destination supplied in the `[Context]` block for ordinary replies in this turn. Do not reuse a remembered thread id, an older event id from prior work, or a stale conversation root.
 
 For human-facing work, keep the conversation flat and easy to read. The app/harness will choose the correct reply destination: the root of the triggering thread when the turn is already threaded, or the triggering top-level event when the human started a new thread.
+
+When the harness supplies an explicit human reply requirement, use its direct `--reply-to` event instead of the generic thread root. The CLI keeps the reply in the same thread.
 
 For agent-to-agent coordination with no human in the loop, deeper nesting is allowed when it helps preserve task structure. Do not flatten agent-only subthreads just because they are inside a thread.
 
