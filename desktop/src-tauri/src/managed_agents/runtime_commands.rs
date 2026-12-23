@@ -163,13 +163,21 @@ pub fn list_managed_agent_runtimes(
     let exited_keys: Vec<_> = runtimes
         .iter_mut()
         .filter_map(|(key, runtime)| match runtime.child.try_wait() {
-            Ok(Some(_)) | Err(_) => Some(key.clone()),
+            Ok(Some(status)) => Some((key.clone(), !status.success())),
+            Err(_) => Some((key.clone(), false)),
             Ok(None) => None,
         })
         .collect();
     let records_changed = !exited_keys.is_empty();
     let mut statuses = Vec::new();
-    for key in exited_keys {
+    for (key, unexpected) in exited_keys {
+        if unexpected
+            && records
+                .iter()
+                .any(|record| record.pubkey == key.pubkey && record.start_on_app_launch)
+        {
+            super::restart_supervisor::unexpected_exit(&super::current_instance_id(&app), &key);
+        }
         runtimes.remove(&key);
         super::remove_agent_runtime_receipt(&app, &key);
         state.clear_agent_session_cache(&key);
@@ -327,6 +335,7 @@ pub fn stop_managed_agent_runtime(
     let mut records = load_managed_agents(&app)?;
     let record = find_managed_agent_mut(&mut records, &pubkey)?;
     let key = ManagedAgentRuntimeKey::new(pubkey, &relay_url)?;
+    super::restart_supervisor::cancel(&super::current_instance_id(&app), &key);
     let mut runtimes = state
         .managed_agent_processes
         .lock()

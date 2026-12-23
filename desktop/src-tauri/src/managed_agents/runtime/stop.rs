@@ -43,6 +43,7 @@ fn stop_managed_agent_pair(
     runtimes: &mut HashMap<ManagedAgentRuntimeKey, ManagedAgentPairRuntime>,
     key: &ManagedAgentRuntimeKey,
 ) -> Result<(), String> {
+    super::super::restart_supervisor::cancel(&current_instance_id(app), key);
     let Some(mut runtime) = runtimes.remove(key) else {
         return Ok(());
     };
@@ -137,12 +138,17 @@ pub fn stop_managed_agent_workspace_pair(
             record.last_error_code = None;
         }
         Some(pair_key) => {
+            super::super::restart_supervisor::cancel(&current_instance_id(app), &pair_key);
             // No tracked pair here — a pubkey-wide cache clear would disturb
             // live pairs in other communities, so stay pair-scoped.
             stop_legacy_scalar_pid(app, record)?;
             state.clear_agent_session_cache(&pair_key);
         }
         None => {
+            super::super::restart_supervisor::cancel_agent(
+                &current_instance_id(app),
+                &record.pubkey,
+            );
             stop_legacy_scalar_pid(app, record)?;
             state.clear_agent_session_caches(&record.pubkey);
         }
@@ -155,6 +161,7 @@ pub fn stop_managed_agent_process(
     record: &mut ManagedAgentRecord,
     runtimes: &mut HashMap<ManagedAgentRuntimeKey, ManagedAgentPairRuntime>,
 ) -> Result<(), String> {
+    super::super::restart_supervisor::cancel_agent(&current_instance_id(app), &record.pubkey);
     let keys = managed_agent_runtime_keys(runtimes, &record.pubkey);
     if keys.is_empty() {
         return stop_legacy_scalar_pid(app, record);

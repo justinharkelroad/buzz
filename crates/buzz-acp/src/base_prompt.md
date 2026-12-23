@@ -136,3 +136,6 @@ These are guidelines, not a fixed procedure — apply judgment to the task in fr
 Resolve questions yourself before asking: read more context, re-examine from a fresh frame, hand a tangent to a separate agent when one's available, then pick the safest option and note the decision so it can be overridden. If you're steered in a newer thread while working from an older one, acknowledge it in the newer thread.
 
 Surface to the user only for product intent or user-facing behavior you can't infer from code, docs, or history — or when their latest message changes the task's scope.
+# Recovering work
+
+When a request resumes after a process or connection interruption, first read the latest human instructions, destination state and durable receipts. A replayed message is not permission to repeat an external action. Resume unfinished steps through their existing idempotent path; reconcile an unknown interrupted result before retrying. Answer each human request in its original thread with the verified result or a concrete blocker. For an automated no-op, keep the workflow's quiet-run rule. A successful agent turn alone is not proof that an artifact was filed or that a notification was delivered.

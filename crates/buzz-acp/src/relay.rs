@@ -1525,6 +1525,8 @@ struct BgState {
     /// relay's rate-limit NOTICE does not carry an event ID, so all unresolved
     /// observer writes are moved back ahead of the parked FIFO when one arrives.
     observer_in_flight: VecDeque<Box<Event>>,
+    /// Shared by live and replay telemetry. Reserve the rest of admission for real replies.
+    observer_sends: VecDeque<tokio::time::Instant>,
     /// Frames evicted from the bounded pending/in-flight observer buffers since
     /// summary log. Makes overflow loss visible instead of silent.
     gated_observer_dropped: u64,
@@ -1564,6 +1566,7 @@ impl BgState {
             observer_resub_needed: false,
             gated_observer_pending: VecDeque::new(),
             observer_in_flight: VecDeque::new(),
+            observer_sends: VecDeque::new(),
             gated_observer_dropped: 0,
             resubscribe_retry: HashSet::new(),
             backoff_step: 0,
@@ -1640,13 +1643,46 @@ impl BgState {
     fn set_rate_limit_gate(&mut self, retry_secs: u64) -> tokio::time::Instant {
         let secs = if retry_secs < 2 { 5 } else { retry_secs };
         let base = Duration::from_secs(secs);
-        let deadline = tokio::time::Instant::now() + jittered_duration(base);
+        // Retry hints are minimum waits. Symmetric jitter used to retry up to
+        // 20% too early and repeatedly hit the same exhausted server window.
+        let delay = base + jittered_duration(Duration::from_secs(1));
+        let deadline = tokio::time::Instant::now() + delay;
         let gate = match self.rate_limit_gate {
             Some(existing) if existing > deadline => existing,
             _ => deadline,
         };
         self.rate_limit_gate = Some(gate);
         gate
+    }
+
+    /// Telemetry may use at most 60 sends/minute, including unacknowledged retries.
+    fn observer_publish_after(&mut self) -> Option<tokio::time::Instant> {
+        let now = tokio::time::Instant::now();
+        while self
+            .observer_sends
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
+        {
+            self.observer_sends.pop_front();
+        }
+        let spacing = self
+            .observer_sends
+            .back()
+            .map(|at| *at + Duration::from_secs(1));
+        let window = self
+            .observer_sends
+            .front()
+            .filter(|_| self.observer_sends.len() >= 60)
+            .map(|at| *at + Duration::from_secs(60));
+        spacing
+            .into_iter()
+            .chain(window)
+            .max()
+            .filter(|at| *at > now)
+    }
+
+    fn record_observer_send(&mut self) {
+        self.observer_sends.push_back(tokio::time::Instant::now());
     }
 
     /// Check whether the rate-limit gate is currently active.
@@ -1958,7 +1994,9 @@ async fn execute_connected_command(
             // order is preserved — then let the main-loop drain deliver them
             // one per pacing tick once the gate clears.
             if event.kind.as_u16() as u32 == KIND_AGENT_OBSERVER_FRAME
-                && (state.check_rate_gate().is_some() || !state.gated_observer_pending.is_empty())
+                && (state.check_rate_gate().is_some()
+                    || !state.gated_observer_pending.is_empty()
+                    || state.observer_publish_after().is_some())
             {
                 debug!(
                     pending = state.gated_observer_pending.len(),
@@ -1986,6 +2024,7 @@ async fn execute_connected_command(
             let is_observer = event.kind.as_u16() as u32 == KIND_AGENT_OBSERVER_FRAME;
             if send_publish_event_frame(ws, &event).await {
                 if is_observer {
+                    state.record_observer_send();
                     state.track_observer_in_flight(event);
                 }
             } else if is_observer {
@@ -2265,6 +2304,9 @@ async fn run_background_task(
                 // promptly even when no other traffic wakes the select loop.
                 drain_pacing_next = state
                     .check_rate_gate()
+                    .into_iter()
+                    .chain(state.observer_publish_after())
+                    .max()
                     .or_else(|| Some(tokio::time::Instant::now() + REQ_PACING_INTERVAL));
             }
         }
@@ -3132,7 +3174,7 @@ async fn drain_gated_observer_pending(
 ) -> usize {
     let mut sent = 0;
     while sent < budget {
-        if state.check_rate_gate().is_some() {
+        if state.check_rate_gate().is_some() || state.observer_publish_after().is_some() {
             break;
         }
         let Some(event) = state.gated_observer_pending.pop_front() else {
@@ -3144,6 +3186,7 @@ async fn drain_gated_observer_pending(
             state.gated_observer_pending.push_front(event);
             break;
         }
+        state.record_observer_send();
         state.track_observer_in_flight(event);
         sent += 1;
     }
@@ -6865,6 +6908,9 @@ mod tests {
         );
 
         for expected in [&first, &second, &third] {
+            if let Some(deadline) = state.observer_publish_after() {
+                tokio::time::sleep_until(deadline).await;
+            }
             assert_eq!(
                 drain_gated_observer_pending(&mut client, &mut state, 1).await,
                 1
@@ -6873,6 +6919,34 @@ mod tests {
             assert_eq!(frame[1]["id"], expected.id.to_hex(), "order preserved");
         }
         assert!(state.gated_observer_pending.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quota_wait_never_shortens_the_server_hint() {
+        let mut state = BgState::new();
+        for seconds in [2, 5, 30, 60] {
+            let now = tokio::time::Instant::now();
+            assert!(state.set_rate_limit_gate(seconds) >= now + Duration::from_secs(seconds));
+        }
+        let longest = state.rate_limit_gate;
+        state.set_rate_limit_gate(0);
+        assert!(state.rate_limit_gate >= longest);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn telemetry_retries_share_the_live_send_budget() {
+        let mut state = BgState::new();
+        for _ in 0..60 {
+            assert!(state.observer_publish_after().is_none());
+            state.record_observer_send();
+            assert!(state.observer_publish_after().is_some());
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert!(state.observer_publish_after().is_none());
+        // The same accounting is used for live frames and parked/retried frames.
+        state.record_observer_send();
+        assert!(state.observer_publish_after().is_some());
+        assert_eq!(state.observer_sends.len(), 60);
     }
 
     #[test]

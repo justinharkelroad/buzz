@@ -54,7 +54,7 @@ pub(crate) fn kill_stale_tracked_processes_with(
 pub fn sync_managed_agent_processes(
     records: &mut [ManagedAgentRecord],
     runtimes: &mut HashMap<ManagedAgentRuntimeKey, ManagedAgentPairRuntime>,
-    _instance_id: &str,
+    instance_id: &str,
 ) -> (bool, Vec<String>) {
     let mut changed = false;
     let mut exited = Vec::new();
@@ -80,6 +80,14 @@ pub fn sync_managed_agent_processes(
         let Some(status) = status else {
             continue;
         };
+
+        if !status.success()
+            && records
+                .iter()
+                .any(|record| record.pubkey == key.pubkey && record.start_on_app_launch)
+        {
+            super::super::restart_supervisor::unexpected_exit(instance_id, key);
+        }
 
         if let Some(record) = records
             .iter_mut()

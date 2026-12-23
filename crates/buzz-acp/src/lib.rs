@@ -9,6 +9,7 @@ mod observer;
 mod pool;
 mod pool_lifecycle;
 mod queue;
+mod recovery;
 mod relay;
 mod setup_mode;
 mod usage;
@@ -1812,12 +1813,32 @@ async fn tokio_main() -> Result<()> {
     // the initial subscribe_since for channels discovered at startup. The Subscribe
     // handler falls back to subscribe_since when last_seen is None, closing the
     // blind spot between "agents ready" and "first REQ sent".
-    let startup_watermark: u64 = std::time::SystemTime::now()
+    let started_at: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
 
     let pubkey_hex = config.keys.public_key().to_hex();
+    let queued_delivery = matches!(config.dedup_mode, DedupMode::Queue);
+    let inbox = if queued_delivery {
+        let recovery_directory = std::env::var_os("BUZZ_ACP_RECOVERY_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or(std::env::current_dir()?.join(".buzz-recovery"));
+        Some(recovery::RecoveryInbox::open(
+            &recovery_directory,
+            &config.relay_url,
+            &pubkey_hex,
+            started_at,
+        )?)
+    } else {
+        None
+    };
+    let startup_watermark = inbox
+        .as_ref()
+        .map_or(started_at, |inbox| inbox.replay_since(started_at));
+    let mut recovered_requests = inbox
+        .as_ref()
+        .map_or_else(VecDeque::new, recovery::RecoveryInbox::pending);
 
     // Parse BUZZ_AUTH_TAG into a nostr::Tag for NIP-OA relay membership delegation.
     let relay_auth_tag: Option<nostr::Tag> = std::env::var("BUZZ_AUTH_TAG")
@@ -1990,6 +2011,9 @@ async fn tokio_main() -> Result<()> {
     let dedup_mode = config.dedup_mode;
     let mut queue =
         EventQueue::new(dedup_mode).with_in_flight_deadline(config.max_turn_duration_secs);
+    if let Some(inbox) = inbox {
+        queue = queue.with_recovery(inbox);
+    }
 
     // Online means the harness can receive work, not merely that its socket is
     // connected. Publishing after channel subscriptions gives desktop callers
@@ -2431,11 +2455,27 @@ async fn tokio_main() -> Result<()> {
                     None
                 }
                 // Remaining branches don't touch pool — evaluated when pool is idle.
-                buzz_event = relay.next_event() => {
+                buzz_event = async {
+                    if let Some(request) = recovered_requests.pop_front() {
+                        return Some(request);
+                    }
+                    relay.next_event().await
+                } => {
                     let _ = result_rx; // end split borrow before relay handling
                     match buzz_event {
                         Some(buzz_event) => {
                             let kind_u32 = buzz_event.event.kind.as_u16() as u32;
+                            // Cold-start replay must not execute an old lifecycle command
+                            // against the new session (notably, re-shutting down after Start).
+                            if is_historical_control(&buzz_event.event, kind_u32, &pubkey_hex, started_at) {
+                                continue;
+                            }
+                            // A saved request is never authority. Removed channels are not replayed.
+                            if kind_u32 != KIND_MEMBER_ADDED_NOTIFICATION
+                                && kind_u32 != KIND_MEMBER_REMOVED_NOTIFICATION
+                                && !subscribed_channel_ids.contains(&buzz_event.channel_id) {
+                                continue;
+                            }
 
                             if kind_u32 == KIND_MEMBER_ADDED_NOTIFICATION
                                 || kind_u32 == KIND_MEMBER_REMOVED_NOTIFICATION
@@ -2762,7 +2802,7 @@ async fn tokio_main() -> Result<()> {
                             };
 
                             let matched = filter::match_event(&buzz_event.event, buzz_event.channel_id, &rules, &pubkey_hex).await;
-                            let prompt_tag = match matched {
+                            let mut prompt_tag = match matched {
                                 Some(m) => m.prompt_tag,
                                 None => {
                                     tracing::debug!(channel_id = %buzz_event.channel_id, kind = buzz_event.event.kind.as_u16(), "event matched no rule — dropping");
@@ -2771,7 +2811,13 @@ async fn tokio_main() -> Result<()> {
                             };
                             // Capture author pubkey before queue.push() moves
                             // buzz_event.event (needed for mode gate below).
+                            if !queue.record_request(&buzz_event)? { continue; }
                             let author_hex = buzz_event.event.pubkey.to_hex();
+                            let verified_workflow = effective_instruction_author(&buzz_event.event, trusted_relay_pubkey.as_ref(), &pubkey_hex) != author_hex;
+                            if !verified_workflow && (owner_cache.get().is_some_and(|owner| owner == author_hex)
+                                || config.respond_to_allowlist.contains(&author_hex)) {
+                                prompt_tag = format!("{}{prompt_tag}", queue::HUMAN_REQUEST_TAG);
+                            }
                             let event_id_hex = buzz_event.event.id.to_hex();
                             // Clone for the non-cancelling steer fork, which
                             // needs the event to render the steer body. The
@@ -2818,10 +2864,11 @@ async fn tokio_main() -> Result<()> {
                                 // is already enforced by the inbound author gate
                                 // above, so the mid-turn signal fires for every
                                 // event that reaches here.
-                                let signal = mode_gate_signal(
+                                let signal = workflow_aware_mode_gate_signal(
                                     config.multiple_event_handling,
                                     &author_hex,
                                     owner_cache.get(),
+                                    verified_workflow,
                                 );
                                 if let Some(signal) = signal {
                                     // Non-cancelling fork: when the mode
@@ -3373,6 +3420,25 @@ fn is_owner_control_command(
         && event_mentions_agent(event, agent_pubkey_hex)
 }
 
+fn is_historical_control(event: &nostr::Event, kind: u32, agent: &str, started_at: u64) -> bool {
+    event.created_at.as_secs() < started_at
+        && ["!shutdown", "!cancel", "!rotate"]
+            .iter()
+            .any(|command| is_owner_control_command(event, kind, command, agent))
+}
+
+fn workflow_aware_mode_gate_signal(
+    mode: MultipleEventHandling,
+    author: &str,
+    owner: Option<&str>,
+    workflow: bool,
+) -> Option<ControlSignal> {
+    if workflow && matches!(mode, MultipleEventHandling::Steer) {
+        return None;
+    }
+    mode_gate_signal(mode, author, owner)
+}
+
 // ── signal_in_flight_task ─────────────────────────────────────────────────────
 
 /// Decide which [`ControlSignal`] (if any) to send to an in-flight turn when a
@@ -3844,7 +3910,14 @@ fn handle_prompt_result(
     }
 
     match &result.source {
-        PromptSource::Channel(ch) => queue.mark_complete(*ch),
+        PromptSource::Channel(ch) => {
+            if matches!(result.outcome, PromptOutcome::Ok(_)) {
+                if let Err(error) = queue.complete_recovered_requests(*ch) {
+                    tracing::error!(channel_id = %ch, %error, "completed requests remain pending for durable recovery");
+                }
+            }
+            queue.mark_complete(*ch);
+        }
         PromptSource::Heartbeat => *heartbeat_in_flight = false,
     }
 
@@ -4966,6 +5039,64 @@ mod owner_control_command_tests {
             KIND_STREAM_MESSAGE,
             "!rotate",
             &agent
+        ));
+    }
+
+    #[test]
+    fn a_new_session_never_replays_an_old_lifecycle_command() {
+        let agent = "ab".repeat(32);
+        for command in ["!shutdown", "!cancel", "!rotate"] {
+            let event = make_event(KIND_STREAM_MESSAGE, command, Some(&agent));
+            let timestamp = event.created_at.as_secs();
+            assert!(is_historical_control(
+                &event,
+                KIND_STREAM_MESSAGE,
+                &agent,
+                timestamp + 1
+            ));
+            assert!(!is_historical_control(
+                &event,
+                KIND_STREAM_MESSAGE,
+                &agent,
+                timestamp
+            ));
+        }
+        let request = make_event(KIND_STREAM_MESSAGE, "Please finish the recap", Some(&agent));
+        assert!(!is_historical_control(
+            &request,
+            KIND_STREAM_MESSAGE,
+            &agent,
+            request.created_at.as_secs() + 1
+        ));
+    }
+
+    #[test]
+    fn routine_workflows_do_not_extend_an_active_turn_but_humans_can_steer() {
+        let owner = "ab".repeat(32);
+        assert!(workflow_aware_mode_gate_signal(
+            MultipleEventHandling::Steer,
+            &owner,
+            Some(&owner),
+            true
+        )
+        .is_none());
+        assert!(matches!(
+            workflow_aware_mode_gate_signal(
+                MultipleEventHandling::Steer,
+                &owner,
+                Some(&owner),
+                false
+            ),
+            Some(ControlSignal::Steer)
+        ));
+        assert!(matches!(
+            workflow_aware_mode_gate_signal(
+                MultipleEventHandling::Interrupt,
+                &owner,
+                Some(&owner),
+                true
+            ),
+            Some(ControlSignal::Interrupt)
         ));
     }
 

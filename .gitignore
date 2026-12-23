@@ -1,5 +1,6 @@
 # Build artifacts
 /target/
+.buzz-recovery/
 /dist/
 /admin-web/dist/
 
