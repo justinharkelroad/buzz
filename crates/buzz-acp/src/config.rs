@@ -358,6 +358,10 @@ pub struct CliArgs {
     )]
     pub multiple_event_handling: MultipleEventHandling,
 
+    /// Channels where authorized human requests require an actual notifying reply.
+    #[arg(long, env = "BUZZ_ACP_REQUIRE_HUMAN_REPLIES_IN", value_delimiter = ',')]
+    pub require_human_replies_in: Vec<Uuid>,
+
     #[arg(long, env = "BUZZ_ACP_NO_IGNORE_SELF")]
     pub no_ignore_self: bool,
 
@@ -534,6 +538,8 @@ pub struct Config {
     pub initial_message: Option<String>,
     pub subscribe_mode: SubscribeMode,
     pub dedup_mode: DedupMode,
+    /// Exact operator-selected channels using verified human replies.
+    pub require_human_replies_in: HashSet<Uuid>,
     pub multiple_event_handling: MultipleEventHandling,
     pub ignore_self: bool,
     pub kinds_override: Option<Vec<u32>>,
@@ -1083,6 +1089,14 @@ impl Config {
             };
 
         validate_multiple_event_handling(args.multiple_event_handling, args.dedup)?;
+        if !args.require_human_replies_in.is_empty()
+            && (!matches!(args.dedup, DedupMode::Queue)
+                || !matches!(args.multiple_event_handling, MultipleEventHandling::Queue))
+        {
+            return Err(ConfigError::ConfigFile(
+                "--require-human-replies-in requires queue dedup and queue event handling".into(),
+            ));
+        }
 
         if args.authorization_decision_receipts
             && args.authorization_decision_receipt_path.is_none()
@@ -1125,6 +1139,7 @@ impl Config {
             initial_message: args.initial_message,
             subscribe_mode: args.subscribe,
             dedup_mode: args.dedup,
+            require_human_replies_in: args.require_human_replies_in.into_iter().collect(),
             multiple_event_handling: args.multiple_event_handling,
             ignore_self: !args.no_ignore_self,
             kinds_override: args.kinds,
@@ -1504,6 +1519,7 @@ mod tests {
             initial_message: None,
             subscribe_mode: mode,
             dedup_mode: DedupMode::Queue,
+            require_human_replies_in: HashSet::new(),
             multiple_event_handling: MultipleEventHandling::Queue,
             ignore_self: true,
             kinds_override: None,

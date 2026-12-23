@@ -1,6 +1,6 @@
 # Agent inbox recovery and admission pacing
 
-Queue-mode agents keep a private, atomic inbox journal scoped to their exact relay URL and agent identity. Admission is persisted after the current author policy and subscription rule pass and before queue dispatch. A successful turn retires only its own dispatched and acknowledged-steer inputs, never a newer request still waiting in that channel. Failure, cancellation, process exit, or a failed checkpoint leaves inputs available for recovery.
+Queue-mode agents keep a private, atomic inbox journal scoped to their exact relay URL and agent identity. Admission is persisted after the current author policy and subscription rule pass and before queue dispatch. A successful turn retires only its own dispatched and acknowledged-steer inputs, never a newer request still waiting in that channel. Failure, process exit, or a failed checkpoint leaves inputs available for recovery. An owner cancel or rotation retires the active inputs it explicitly discards.
 
 On restart, pending events pass through the ordinary current membership, author and rule checks again. The live subscription also resumes from the last recorded input timestamp, bounded to the last 72 hours, to cover the downtime gap. Completed event IDs suppress duplicate delivery; pending events retain their original identity and chronological order. Old lifecycle commands are not applied to a newly started session. Non-queue delivery modes retain their existing semantics.
 
@@ -11,6 +11,12 @@ Recovery is at least once, not a grant to repeat an external effect. Before resu
 The relay rate-limit hint is a minimum wait, with only additional jitter. Live and retried observer frames share a paced 60-send/minute budget, reserving admission for actual replies. Subscription recovery, typing and user messages keep their existing authentication and access checks; relay quotas are not increased.
 
 After the live author gate, owner and explicitly allowlisted human requests take queue priority over routine workflow traffic. Human-only batches avoid burying those requests in an automation backlog; routine requests remain queued. Verified routine workflows do not steer an active turn in default Steer mode, so repeated scheduled pickups cannot continually extend its deadline. Explicit interrupt modes retain their existing behavior. Priority adds no authority.
+
+## Verifying replies to human requests
+
+Use `BUZZ_ACP_REQUIRE_HUMAN_REPLIES_IN` with a comma-separated list of exact channel UUIDs and both queue modes enabled. An owner or allowlisted human request in those channels gets its own turn. The relay must store an agent-signed reply directly referencing the request and mentioning that human before the normal success is recorded. Scheduled workflow turns continue without requiring a chat reply.
+
+An unconfirmed reply stays in the inbox. The harness checks the relay before asking the agent to recover the answer. A publication-only turn can look up existing receipts and report the result. A failed or truncated query delays recovery. If the repair ends without a reply, the harness can post a fixed failure notice to the original requester, with no model text or client details. A verified chat reply is evidence of delivery. Recap filing still requires its own artifact readback.
 
 ## Regression evidence
 

@@ -71,6 +71,75 @@ mod inbox_restart_tests {
         std::fs::remove_dir_all(directory).expect("cleanup");
     }
     #[test]
+    fn a_deferred_human_reply_survives_restart_without_blocking_a_pickup() {
+        use crate::delivery::ReplyPhase;
+        use nostr::Tag;
+
+        let directory =
+            std::env::temp_dir().join(format!("buzz-reply-recovery-{}", Uuid::new_v4()));
+        let relay = "relay";
+        let principal = "principal";
+        let channel = Uuid::new_v4();
+        let human = BuzzEvent {
+            channel_id: channel,
+            event: EventBuilder::new(
+                Kind::Custom(buzz_core::kind::KIND_STREAM_MESSAGE as u16),
+                "Please file the recap",
+            )
+            .tags([Tag::parse(["h", &channel.to_string()]).expect("channel")])
+            .sign_with_keys(&Keys::generate())
+            .expect("input"),
+        };
+        let admit_human = |queue: &mut EventQueue| {
+            assert!(queue.record_request(&human).expect("persist input"));
+            queue.push(QueuedEvent {
+                channel_id: channel,
+                event: human.event.clone(),
+                prompt_tag: format!("{HUMAN_REQUEST_TAG}test"),
+                received_at: Instant::now(),
+                authorization_receipt: None,
+            });
+        };
+        let inbox = RecoveryInbox::open(&directory, relay, principal, 1).expect("inbox");
+        let mut queue = EventQueue::new(DedupMode::Queue)
+            .with_reply_channels(HashSet::from([channel]))
+            .with_recovery(inbox);
+        admit_human(&mut queue);
+        let human_batch = queue.flush_next().expect("human input");
+        assert_eq!(
+            queue.reply_check(&human_batch).expect("reply").phase,
+            ReplyPhase::Work
+        );
+        queue
+            .defer_reply(human_batch, ReplyPhase::ReplyOnly)
+            .expect("defer publication");
+        queue.mark_complete(channel);
+        let pickup = request(channel, "Scheduled recap pickup");
+        enqueue(&mut queue, &pickup);
+        let pickup_batch = queue.flush_next().expect("pickup is not blocked");
+        assert_eq!(pickup_batch.events[0].event.id, pickup.event.id);
+        assert!(queue.reply_check(&pickup_batch).is_none());
+        queue
+            .complete_recovered_requests(channel)
+            .expect("complete pickup");
+        drop(queue);
+
+        let inbox = RecoveryInbox::open(&directory, relay, principal, 2).expect("restart");
+        assert_eq!(inbox.pending().len(), 1);
+        let mut queue = EventQueue::new(DedupMode::Queue)
+            .with_reply_channels(HashSet::from([channel]))
+            .with_recovery(inbox);
+        admit_human(&mut queue);
+        let resumed = queue.flush_next().expect("restored request");
+        assert_eq!(
+            queue.reply_check(&resumed).expect("reply").phase,
+            ReplyPhase::ReplyOnly
+        );
+        drop(queue);
+        std::fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
     fn failed_turn_and_acknowledged_steer_survive_a_restart() {
         let directory =
             std::env::temp_dir().join(format!("buzz-queue-recovery-{}", Uuid::new_v4()));
@@ -283,6 +352,8 @@ pub struct FlushBatch {
 pub struct EventQueue {
     recovery: Option<crate::recovery::RecoveryInbox>,
     recovery_in_flight: HashMap<Uuid, HashSet<String>>,
+    reply_channels: HashSet<Uuid>,
+    deferred_replies: VecDeque<(Instant, QueuedEvent)>,
     queues: HashMap<Uuid, VecDeque<QueuedEvent>>,
     in_flight_channels: HashSet<Uuid>,
     /// Per-channel deadline for auto-expiring stuck in-flight entries.
@@ -328,6 +399,8 @@ impl EventQueue {
         Self {
             recovery: None,
             recovery_in_flight: HashMap::new(),
+            reply_channels: HashSet::new(),
+            deferred_replies: VecDeque::new(),
             queues: HashMap::new(),
             in_flight_channels: HashSet::new(),
             in_flight_deadlines: HashMap::new(),
@@ -354,6 +427,69 @@ impl EventQueue {
     pub(crate) fn with_recovery(mut self, inbox: crate::recovery::RecoveryInbox) -> Self {
         self.recovery = Some(inbox);
         self
+    }
+
+    /// Process one human request per turn in channels requiring a receipt.
+    pub(crate) fn with_reply_channels(mut self, channels: HashSet<Uuid>) -> Self {
+        self.reply_channels = channels;
+        self
+    }
+
+    /// Return the receipt requirement for a single authenticated human input.
+    pub(crate) fn reply_check(&self, batch: &FlushBatch) -> Option<crate::delivery::ReplyCheck> {
+        let [input] = batch.events.as_slice() else {
+            return None;
+        };
+        if !self.reply_channels.contains(&batch.channel_id)
+            || !input.prompt_tag.starts_with(HUMAN_REQUEST_TAG)
+        {
+            return None;
+        }
+        let request = crate::delivery::ReplyRequirement::new(batch.channel_id, &input.event)?;
+        let phase = self
+            .recovery
+            .as_ref()?
+            .reply_phase(&input.event.id.to_hex());
+        Some(crate::delivery::ReplyCheck { request, phase })
+    }
+
+    /// Keep the request durable and retry publication without redoing its work.
+    pub(crate) fn defer_reply(
+        &mut self,
+        batch: FlushBatch,
+        phase: crate::delivery::ReplyPhase,
+    ) -> anyhow::Result<()> {
+        let [input] = batch.events.as_slice() else {
+            anyhow::bail!("invalid reply batch");
+        };
+        self.recovery
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing recovery inbox"))?
+            .set_reply_phase(&input.event.id.to_hex(), phase)?;
+        let retry_at = Instant::now() + Duration::from_secs(15);
+        self.deferred_replies.push_back((
+            retry_at,
+            QueuedEvent {
+                channel_id: batch.channel_id,
+                event: input.event.clone(),
+                received_at: retry_at,
+                prompt_tag: input.prompt_tag.clone(),
+                authorization_receipt: input.authorization_receipt.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    fn queue_due_replies(&mut self, now: Instant) {
+        while self
+            .deferred_replies
+            .front()
+            .is_some_and(|(due, _)| *due <= now)
+        {
+            if let Some((_, event)) = self.deferred_replies.pop_front() {
+                self.push(event);
+            }
+        }
     }
 
     /// Persist after current authorization and subscription checks, before dispatch.
@@ -454,6 +590,7 @@ impl EventQueue {
     /// inserts into `in_flight_channels`, and returns the batch.
     pub fn flush_next(&mut self) -> Option<FlushBatch> {
         let now = Instant::now();
+        self.queue_due_replies(now);
 
         // Auto-expire any stuck in-flight entries that missed mark_complete.
         let expired: Vec<Uuid> = self
@@ -547,11 +684,15 @@ impl EventQueue {
             .iter()
             .take_while(|event| event.prompt_tag.starts_with(HUMAN_REQUEST_TAG))
             .count();
-        let drain_count = MAX_BATCH_EVENTS.min(if priority_count > 0 {
-            priority_count
+        let drain_count = if priority_count > 0 && self.reply_channels.contains(&channel_id) {
+            1
         } else {
-            queue.len()
-        });
+            MAX_BATCH_EVENTS.min(if priority_count > 0 {
+                priority_count
+            } else {
+                queue.len()
+            })
+        };
         let mut events: Vec<BatchEvent> = queue
             .drain(..drain_count)
             .map(|qe| BatchEvent {
@@ -784,6 +925,7 @@ impl EventQueue {
     /// full `flush_next` call.
     pub fn has_flushable_work(&mut self) -> bool {
         let now = Instant::now();
+        self.queue_due_replies(now);
 
         // Auto-expire stuck in-flight entries (same logic as flush_next).
         let expired: Vec<Uuid> = self
@@ -852,7 +994,7 @@ impl EventQueue {
     /// Returns the event IDs of dropped events so the caller can clean up
     /// any reactions (👀) that were added at queue-push time.
     pub fn drain_channel(&mut self, channel_id: Uuid) -> Vec<String> {
-        let ids = self
+        let mut ids: Vec<String> = self
             .queues
             .remove(&channel_id)
             .map(|q| q.into_iter().map(|e| e.event.id.to_hex()).collect())
@@ -862,6 +1004,14 @@ impl EventQueue {
         self.cancelled_batches.remove(&channel_id);
         self.cancel_reasons.remove(&channel_id);
         self.withheld_native_steer.remove(&channel_id);
+        self.deferred_replies.retain(|(_, event)| {
+            if event.channel_id == channel_id {
+                ids.push(event.event.id.to_hex());
+                false
+            } else {
+                true
+            }
+        });
         // Preserve in_flight_channels AND in_flight_deadlines: the in-flight
         // task will eventually complete (calling mark_complete) or the deadline
         // will expire (auto-cleaning the channel). Removing deadlines without

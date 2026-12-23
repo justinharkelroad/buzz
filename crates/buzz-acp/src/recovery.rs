@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::delivery::ReplyPhase;
 use crate::relay::BuzzEvent;
 
 const MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -21,6 +22,8 @@ const REPLAY_WINDOW: u64 = 3 * 24 * 60 * 60;
 struct Pending {
     channel_id: Uuid,
     event: Event,
+    #[serde(default)]
+    reply_phase: ReplyPhase,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -146,13 +149,11 @@ impl RecoveryInbox {
             return Ok(false);
         }
         let mut next = self.state.clone();
-        next.pending.insert(
-            id.clone(),
-            Pending {
-                channel_id: request.channel_id,
-                event: request.event.clone(),
-            },
-        );
+        next.pending.entry(id.clone()).or_insert_with(|| Pending {
+            channel_id: request.channel_id,
+            event: request.event.clone(),
+            reply_phase: ReplyPhase::Work,
+        });
         if next.pending.len() > MAX_PENDING {
             bail!("recovery inbox full; pending requests preserved");
         }
@@ -161,6 +162,27 @@ impl RecoveryInbox {
         self.state = next;
         self.admitted.insert(id);
         Ok(true)
+    }
+
+    /// Restore the publication stage without replacing the stored event.
+    pub(crate) fn reply_phase(&self, id: &str) -> ReplyPhase {
+        self.state
+            .pending
+            .get(id)
+            .map_or(ReplyPhase::Work, |entry| entry.reply_phase)
+    }
+
+    /// Persist the next publication stage before retrying a delivered input.
+    pub(crate) fn set_reply_phase(&mut self, id: &str, phase: ReplyPhase) -> Result<()> {
+        let mut next = self.state.clone();
+        let entry = next
+            .pending
+            .get_mut(id)
+            .context("reply input missing from inbox")?;
+        entry.reply_phase = phase;
+        self.persist(&next)?;
+        self.state = next;
+        Ok(())
     }
 
     /// Retire only the requests included in a successfully completed turn.

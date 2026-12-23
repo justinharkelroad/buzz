@@ -3,6 +3,7 @@
 mod acp;
 mod authorization;
 mod config;
+mod delivery;
 mod engram_fetch;
 mod filter;
 mod observer;
@@ -2012,7 +2013,9 @@ async fn tokio_main() -> Result<()> {
     let mut queue =
         EventQueue::new(dedup_mode).with_in_flight_deadline(config.max_turn_duration_secs);
     if let Some(inbox) = inbox {
-        queue = queue.with_recovery(inbox);
+        queue = queue
+            .with_recovery(inbox)
+            .with_reply_channels(config.require_human_replies_in.clone());
     }
 
     // Online means the harness can receive work, not merely that its socket is
@@ -2681,6 +2684,9 @@ async fn tokio_main() -> Result<()> {
                                             buzz_event.channel_id,
                                             ControlSignal::Cancel,
                                         );
+                                        if fired {
+                                            queue.complete_recovered_requests(buzz_event.channel_id)?;
+                                        }
                                         if !fired {
                                             tracing::warn!(
                                                 channel_id = %buzz_event.channel_id,
@@ -2719,6 +2725,9 @@ async fn tokio_main() -> Result<()> {
                                             buzz_event.channel_id,
                                             ControlSignal::Rotate,
                                         );
+                                        if fired {
+                                            queue.complete_recovered_requests(buzz_event.channel_id)?;
+                                        }
                                         if fired {
                                             tracing::info!(
                                                 channel_id = %buzz_event.channel_id,
@@ -2803,7 +2812,7 @@ async fn tokio_main() -> Result<()> {
 
                             let matched = filter::match_event(&buzz_event.event, buzz_event.channel_id, &rules, &pubkey_hex).await;
                             let mut prompt_tag = match matched {
-                                Some(m) => m.prompt_tag,
+                                Some(m) => m.prompt_tag.trim_start_matches(queue::HUMAN_REQUEST_TAG).to_owned(),
                                 None => {
                                     tracing::debug!(channel_id = %buzz_event.channel_id, kind = buzz_event.event.kind.as_u16(), "event matched no rule — dropping");
                                     continue;
@@ -3657,6 +3666,7 @@ fn dispatch_pending(
         };
         tracing::debug!(agent = agent.index, channel = %channel_id, affinity_hit, "agent_claimed");
 
+        let reply_check = queue.reply_check(&batch);
         let recoverable_batch = match ctx.dedup_mode {
             DedupMode::Queue => Some(batch.clone()),
             DedupMode::Drop => None,
@@ -3694,6 +3704,7 @@ fn dispatch_pending(
                 result_tx,
                 Some(control_rx),
                 task_turn_id,
+                reply_check,
             )
             .await;
         });
@@ -3810,7 +3821,24 @@ fn handle_prompt_result(
         // Don't requeue batches for channels the agent was removed from —
         // those events are stale and should be silently dropped.
         if !removed_channels.contains(&batch.channel_id) {
-            if matches!(
+            let pending_reply = match result.outcome {
+                PromptOutcome::DeliveryPending(phase) => Some(phase),
+                PromptOutcome::Error(_)
+                | PromptOutcome::AgentExited
+                | PromptOutcome::Timeout(_)
+                    if queue
+                        .reply_check(&batch)
+                        .is_some_and(|check| check.phase == delivery::ReplyPhase::ReplyOnly) =>
+                {
+                    Some(delivery::ReplyPhase::VerifyOnly)
+                }
+                _ => None,
+            };
+            if let Some(phase) = pending_reply {
+                if let Err(error) = queue.defer_reply(batch, phase) {
+                    tracing::error!(%error, "pending human reply could not be checkpointed");
+                }
+            } else if matches!(
                 result.outcome,
                 PromptOutcome::Cancelled | PromptOutcome::CancelDrainTimeout(_)
             ) {
@@ -3930,6 +3958,7 @@ fn handle_prompt_result(
 
     let outcome_label = match &result.outcome {
         PromptOutcome::Ok(_) => "ok",
+        PromptOutcome::DeliveryPending(_) => "delivery_pending",
         PromptOutcome::Error(_) => "error",
         PromptOutcome::Timeout(TimeoutKind::Idle) => "idle_timeout",
         PromptOutcome::Timeout(TimeoutKind::Hard { .. }) => "hard_timeout",
@@ -3976,8 +4005,8 @@ fn handle_prompt_result(
     };
 
     match result.outcome {
-        // Successful prompt — return agent to pool.
-        PromptOutcome::Ok(_) => {
+        // Healthy agent can accept other turns during the publication backoff.
+        PromptOutcome::Ok(_) | PromptOutcome::DeliveryPending(_) => {
             tracing::debug!(
                 agent = agent_index,
                 outcome = outcome_label,
@@ -4315,6 +4344,7 @@ fn dispatch_heartbeat(
             result_tx,
             None,
             task_turn_id,
+            None,
         )
         .await;
     });
@@ -6426,6 +6456,7 @@ mod build_mcp_servers_tests {
             initial_message: None,
             subscribe_mode: config::SubscribeMode::All,
             dedup_mode: config::DedupMode::Queue,
+            require_human_replies_in: HashSet::new(),
             multiple_event_handling: config::MultipleEventHandling::Queue,
             ignore_self: true,
             kinds_override: None,
@@ -6650,6 +6681,7 @@ mod error_outcome_emission_tests {
             initial_message: None,
             subscribe_mode: config::SubscribeMode::All,
             dedup_mode: config::DedupMode::Queue,
+            require_human_replies_in: HashSet::new(),
             multiple_event_handling: config::MultipleEventHandling::Queue,
             ignore_self: true,
             kinds_override: None,
