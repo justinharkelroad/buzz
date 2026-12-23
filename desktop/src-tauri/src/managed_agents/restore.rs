@@ -225,6 +225,7 @@ pub async fn restore_managed_agents_on_launch(
     }
 
     if agents_to_start.is_empty() {
+        super::restart_supervisor::start(app.clone());
         return Ok(());
     }
 
@@ -465,6 +466,7 @@ pub async fn restore_managed_agents_on_launch(
         });
     }
 
+    super::restart_supervisor::start(app.clone());
     Ok(())
 }
 

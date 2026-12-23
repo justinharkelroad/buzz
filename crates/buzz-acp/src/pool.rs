@@ -36,6 +36,7 @@ use crate::acp::{
 };
 use crate::authorization::now_rfc3339;
 use crate::config::{compose_session_title, DedupMode, PermissionMode};
+use crate::delivery::{ReplyCheck, ReplyPhase, ReplyProbe};
 use crate::observer;
 use crate::queue::{
     CancelReason, ContextMessage, ConversationContext, FlushBatch, PromptChannelInfo,
@@ -438,6 +439,8 @@ pub enum TimeoutKind {
 #[allow(dead_code)]
 pub enum PromptOutcome {
     Ok(StopReason),
+    /// Work ended, but publication still needs to be verified or repaired.
+    DeliveryPending(ReplyPhase),
     Error(AcpError),
     AgentExited,
     Timeout(TimeoutKind),
@@ -1505,6 +1508,7 @@ fn send_prompt_result(
 ///
 /// The agent is ALWAYS returned — even on panic the `JoinSet` detects the
 /// abort and the caller uses `task_map` to recover the agent index.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_prompt_task(
     mut agent: OwnedAgent,
     batch: Option<FlushBatch>,
@@ -1513,6 +1517,7 @@ pub async fn run_prompt_task(
     result_tx: mpsc::UnboundedSender<PromptResult>,
     control_rx: Option<tokio::sync::oneshot::Receiver<ControlSignal>>,
     turn_id: String,
+    reply_check: Option<ReplyCheck>,
 ) {
     // Is this a channel prompt or a heartbeat?
     let source = match &batch {
@@ -1523,6 +1528,38 @@ pub async fn run_prompt_task(
         PromptSource::Channel(channel_id) => Some(*channel_id),
         PromptSource::Heartbeat => None,
     };
+    if let Some(check) = reply_check
+        .as_ref()
+        .filter(|check| check.phase != ReplyPhase::Work)
+    {
+        let probe = check.request.probe(&ctx.rest_client).await;
+        match (probe, check.phase) {
+            (ReplyProbe::Verified, _) => {
+                send_prompt_result(
+                    &result_tx,
+                    &turn_id,
+                    agent,
+                    source,
+                    PromptOutcome::Ok(StopReason::EndTurn),
+                    None,
+                );
+                return;
+            }
+            (ReplyProbe::Missing, ReplyPhase::ReplyOnly) => {}
+            (probe, phase) => {
+                let accepted = probe == ReplyProbe::Missing
+                    && phase == ReplyPhase::VerifyOnly
+                    && check.request.report_failure(&ctx.rest_client).await;
+                let (outcome, retry) = if accepted {
+                    (PromptOutcome::Ok(StopReason::EndTurn), None)
+                } else {
+                    (PromptOutcome::DeliveryPending(phase), batch)
+                };
+                send_prompt_result(&result_tx, &turn_id, agent, source, outcome, retry);
+                return;
+            }
+        }
+    }
     // RFC3339 UTC, seconds precision, `Z` suffix: matches every other
     // emitted-record timestamp (see `authorization::now_rfc3339`) so the
     // acceptance validator's timestamp regex applies uniformly.
@@ -1991,7 +2028,7 @@ pub async fn run_prompt_task(
     // (`prompt[0].text.startsWith("/")`) fires; the wrapped Buzz context
     // follows as a second block.
     let mut slash_command: Option<String> = None;
-    let prompt_sections: Vec<String> = if let Some(text) = prompt_text {
+    let mut prompt_sections: Vec<String> = if let Some(text) = prompt_text {
         // Heartbeats create their session before this point, so a Goose method-not-found
         // probe has already selected the correct framing for this process.
         let text = prepend_base_for_legacy(
@@ -2072,6 +2109,14 @@ pub async fn run_prompt_task(
         tokio::spawn(async move {
             react_working(&rest, &ids).await;
         });
+    }
+
+    if let Some(ref check) = reply_check {
+        if check.phase == ReplyPhase::ReplyOnly {
+            // A repair must not re-enter a slash command that already ran.
+            slash_command = None;
+        }
+        prompt_sections.push(check.request.instruction(check.phase));
     }
 
     // Slash-command pass-through sends the bare command as the first text
@@ -2250,14 +2295,10 @@ pub async fn run_prompt_task(
                             Some(buzz_core::agent_turn_metric::StopReason::EndTurn),
                         )
                         .await;
-                        send_prompt_result(
-                            &result_tx,
-                            &turn_id,
-                            agent,
-                            source,
-                            PromptOutcome::Ok(StopReason::EndTurn),
-                            None, // turn succeeded — batch was processed, no requeue
-                        );
+                        let (outcome, batch) = finish_reply_check(
+                            &ctx, reply_check.as_ref(), StopReason::EndTurn, batch,
+                        ).await;
+                        send_prompt_result(&result_tx, &turn_id, agent, source, outcome, batch);
                         return;
                     }
                 }
@@ -2313,14 +2354,9 @@ pub async fn run_prompt_task(
             )
             .await;
 
-            send_prompt_result(
-                &result_tx,
-                &turn_id,
-                agent,
-                source,
-                PromptOutcome::Ok(stop_reason),
-                None,
-            );
+            let (outcome, batch) =
+                finish_reply_check(&ctx, reply_check.as_ref(), stop_reason, batch).await;
+            send_prompt_result(&result_tx, &turn_id, agent, source, outcome, batch);
         }
         Err(AcpError::AgentExited) => {
             tracing::error!(target: "pool::prompt", "agent {} exited during prompt", agent.index);
@@ -3435,6 +3471,26 @@ fn requeue_batch_if_queue(ctx: &PromptContext, batch: Option<FlushBatch>) -> Opt
         DedupMode::Queue => batch,
         DedupMode::Drop => None,
     }
+}
+
+/// A successful ACP prompt only retires a protected input after relay readback.
+async fn finish_reply_check(
+    ctx: &PromptContext,
+    check: Option<&ReplyCheck>,
+    stop: StopReason,
+    batch: Option<FlushBatch>,
+) -> (PromptOutcome, Option<FlushBatch>) {
+    if let Some(check) = check {
+        if check.request.probe(&ctx.rest_client).await != ReplyProbe::Verified {
+            let phase = if check.phase == ReplyPhase::Work {
+                ReplyPhase::ReplyOnly
+            } else {
+                ReplyPhase::VerifyOnly
+            };
+            return (PromptOutcome::DeliveryPending(phase), batch);
+        }
+    }
+    (PromptOutcome::Ok(stop), None)
 }
 
 /// Map a cancelling [`ControlSignal`] to the [`CancelReason`] that should frame
@@ -5621,6 +5677,7 @@ mod tests {
             PromptOutcome::Error(_) => "Error",
             PromptOutcome::Cancelled => "Cancelled",
             PromptOutcome::Ok(_) => "Ok",
+            PromptOutcome::DeliveryPending(_) => "DeliveryPending",
         };
         assert_eq!(
             label, expected,

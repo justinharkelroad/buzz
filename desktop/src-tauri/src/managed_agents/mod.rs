@@ -25,6 +25,8 @@ pub(crate) mod readiness;
 pub(crate) mod reconcile;
 mod relay_mesh;
 mod repos;
+mod restart_budget;
+pub(crate) mod restart_supervisor;
 mod restore;
 pub mod retention;
 mod runtime;

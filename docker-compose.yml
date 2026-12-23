@@ -101,7 +101,11 @@ services:
     restart: unless-stopped
 
   minio:
-    image: minio/minio:latest
+    image: buzz-test-minio:source-7aac2a2c5b7c
+    pull_policy: build
+    build:
+      context: ./deploy/test-storage
+      target: server
     container_name: buzz-minio
     command: server /data --console-address ":9001"
     environment:
@@ -130,7 +134,11 @@ services:
     restart: unless-stopped
 
   minio-init:
-    image: minio/mc:latest
+    image: buzz-test-mc:source-77f82e18b540
+    pull_policy: build
+    build:
+      context: ./deploy/test-storage
+      target: client
     container_name: buzz-minio-init
     depends_on:
       minio:

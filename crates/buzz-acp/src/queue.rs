@@ -21,11 +21,222 @@ use uuid::Uuid;
 use crate::authorization::AuthorizationReceiptSeed;
 use crate::config::DedupMode;
 
+#[cfg(test)]
+mod inbox_restart_tests {
+    use super::*;
+    use crate::recovery::RecoveryInbox;
+    use crate::relay::BuzzEvent;
+    use nostr::{EventBuilder, Keys, Kind};
+
+    fn request(channel_id: Uuid, text: &str) -> BuzzEvent {
+        BuzzEvent {
+            channel_id,
+            event: EventBuilder::new(Kind::TextNote, text)
+                .sign_with_keys(&Keys::generate())
+                .expect("synthetic request"),
+        }
+    }
+    fn enqueue(queue: &mut EventQueue, request: &BuzzEvent) {
+        assert!(queue.record_request(request).expect("durable admission"));
+        assert!(queue.push(QueuedEvent {
+            channel_id: request.channel_id,
+            event: request.event.clone(),
+            received_at: Instant::now() - Duration::from_secs(1),
+            prompt_tag: "test".into(),
+            authorization_receipt: None,
+        }));
+    }
+    #[test]
+    fn successful_turn_does_not_retire_a_newer_queued_request() {
+        let directory =
+            std::env::temp_dir().join(format!("buzz-queue-recovery-{}", Uuid::new_v4()));
+        let inbox = RecoveryInbox::open(&directory, "relay", "principal", 1).expect("inbox");
+        let mut queue = EventQueue::new(DedupMode::Queue).with_recovery(inbox);
+        let channel = Uuid::new_v4();
+        let first = request(channel, "First request");
+        let later = request(channel, "Newer request while the turn is running");
+        enqueue(&mut queue, &first);
+        assert!(queue.flush_next().is_some());
+        enqueue(&mut queue, &later);
+        queue
+            .complete_recovered_requests(channel)
+            .expect("persist completion");
+        queue.mark_complete(channel);
+        drop(queue);
+        let mut restarted =
+            RecoveryInbox::open(&directory, "relay", "principal", 2).expect("restart");
+        assert_eq!(restarted.pending().len(), 1);
+        assert_eq!(restarted.pending()[0].event.id, later.event.id);
+        assert!(!restarted.accept(&first, 2).expect("do not repeat success"));
+        std::fs::remove_dir_all(directory).expect("cleanup");
+    }
+    #[test]
+    fn a_deferred_human_reply_survives_restart_without_blocking_a_pickup() {
+        use crate::delivery::ReplyPhase;
+        use nostr::Tag;
+
+        let directory =
+            std::env::temp_dir().join(format!("buzz-reply-recovery-{}", Uuid::new_v4()));
+        let relay = "relay";
+        let principal = "principal";
+        let channel = Uuid::new_v4();
+        let human = BuzzEvent {
+            channel_id: channel,
+            event: EventBuilder::new(
+                Kind::Custom(buzz_core::kind::KIND_STREAM_MESSAGE as u16),
+                "Please file the recap",
+            )
+            .tags([Tag::parse(["h", &channel.to_string()]).expect("channel")])
+            .sign_with_keys(&Keys::generate())
+            .expect("input"),
+        };
+        let admit_human = |queue: &mut EventQueue| {
+            assert!(queue.record_request(&human).expect("persist input"));
+            queue.push(QueuedEvent {
+                channel_id: channel,
+                event: human.event.clone(),
+                prompt_tag: format!("{HUMAN_REQUEST_TAG}test"),
+                received_at: Instant::now(),
+                authorization_receipt: None,
+            });
+        };
+        let inbox = RecoveryInbox::open(&directory, relay, principal, 1).expect("inbox");
+        let mut queue = EventQueue::new(DedupMode::Queue)
+            .with_reply_channels(HashSet::from([channel]))
+            .with_recovery(inbox);
+        admit_human(&mut queue);
+        let human_batch = queue.flush_next().expect("human input");
+        assert_eq!(
+            queue.reply_check(&human_batch).expect("reply").phase,
+            ReplyPhase::Work
+        );
+        queue
+            .defer_reply(human_batch, ReplyPhase::ReplyOnly)
+            .expect("defer publication");
+        queue.mark_complete(channel);
+        let pickup = request(channel, "Scheduled recap pickup");
+        enqueue(&mut queue, &pickup);
+        let pickup_batch = queue.flush_next().expect("pickup is not blocked");
+        assert_eq!(pickup_batch.events[0].event.id, pickup.event.id);
+        assert!(queue.reply_check(&pickup_batch).is_none());
+        queue
+            .complete_recovered_requests(channel)
+            .expect("complete pickup");
+        drop(queue);
+
+        let inbox = RecoveryInbox::open(&directory, relay, principal, 2).expect("restart");
+        assert_eq!(inbox.pending().len(), 1);
+        let mut queue = EventQueue::new(DedupMode::Queue)
+            .with_reply_channels(HashSet::from([channel]))
+            .with_recovery(inbox);
+        admit_human(&mut queue);
+        let resumed = queue.flush_next().expect("restored request");
+        assert_eq!(
+            queue.reply_check(&resumed).expect("reply").phase,
+            ReplyPhase::ReplyOnly
+        );
+        drop(queue);
+        std::fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn failed_turn_and_acknowledged_steer_survive_a_restart() {
+        let directory =
+            std::env::temp_dir().join(format!("buzz-queue-recovery-{}", Uuid::new_v4()));
+        let inbox = RecoveryInbox::open(&directory, "relay", "principal", 1).expect("inbox");
+        let mut queue = EventQueue::new(DedupMode::Queue).with_recovery(inbox);
+        let channel = Uuid::new_v4();
+        let first = request(channel, "First request");
+        let steered = request(channel, "Please also answer Mary");
+        enqueue(&mut queue, &first);
+        assert!(queue.flush_next().is_some());
+        enqueue(&mut queue, &steered);
+        assert!(queue.mark_native_steer_pending(channel, &steered.event.id.to_hex()));
+        queue.remove_event(channel, &steered.event.id.to_hex());
+        // A failure is not successful completion, even though the adapter accepted a steer.
+        queue.mark_complete(channel);
+        drop(queue);
+        assert_eq!(
+            RecoveryInbox::open(&directory, "relay", "principal", 2)
+                .expect("restart")
+                .pending()
+                .len(),
+            2
+        );
+        std::fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn successful_cancelled_only_batch_retires_its_recovered_input() {
+        let directory =
+            std::env::temp_dir().join(format!("buzz-cancel-recovery-{}", Uuid::new_v4()));
+        let inbox = RecoveryInbox::open(&directory, "relay", "principal", 1).expect("inbox");
+        let mut queue = EventQueue::new(DedupMode::Queue).with_recovery(inbox);
+        let channel = Uuid::new_v4();
+        let event = request(channel, "Finish this request after interruption");
+        enqueue(&mut queue, &event);
+        let batch = queue.flush_next().expect("first turn");
+        queue.requeue_as_cancelled(batch, CancelReason::Interrupt);
+        queue.mark_complete(channel);
+        assert!(queue.flush_next().is_some());
+        queue
+            .complete_recovered_requests(channel)
+            .expect("persist success");
+        queue.mark_complete(channel);
+        drop(queue);
+        let restarted = RecoveryInbox::open(&directory, "relay", "principal", 2).expect("restart");
+        assert!(restarted.pending().is_empty());
+        drop(restarted);
+        std::fs::remove_dir_all(directory).expect("cleanup");
+    }
+
+    #[test]
+    fn human_requests_precede_routine_backlog_without_dropping_it() {
+        let mut queue = EventQueue::new(DedupMode::Queue);
+        let routine_channel = Uuid::new_v4();
+        let human_channel = Uuid::new_v4();
+        for (channel, text, human) in [
+            (routine_channel, "Old routine job", false),
+            (human_channel, "Another routine job", false),
+            (human_channel, "Please answer Mary", true),
+            (human_channel, "Please finish the recap", true),
+        ] {
+            let event = request(channel, text);
+            queue.push(QueuedEvent {
+                channel_id: channel,
+                event: event.event,
+                received_at: Instant::now() - Duration::from_secs(1),
+                prompt_tag: if human {
+                    format!("{HUMAN_REQUEST_TAG}test")
+                } else {
+                    "test".into()
+                },
+                authorization_receipt: None,
+            });
+        }
+        let batch = queue.flush_next().expect("human batch");
+        assert_eq!(batch.channel_id, human_channel);
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events[0].event.content, "Please answer Mary");
+        assert_eq!(batch.events[1].event.content, "Please finish the recap");
+        assert_eq!(queue.queued_event_count(&human_channel), 1);
+        assert_eq!(queue.queued_event_count(&routine_channel), 1);
+        queue.mark_complete(human_channel);
+        assert_eq!(
+            queue.flush_next().expect("routine retained").events.len(),
+            1
+        );
+    }
+}
+
 /// Maximum events queued per channel before oldest events are dropped.
 const MAX_PENDING_PER_CHANNEL: usize = 500;
 
 /// Maximum events drained into a single batch.
 const MAX_BATCH_EVENTS: usize = 50;
+
+/// Queue priority marker applied only after the existing live author gate.
+pub(crate) const HUMAN_REQUEST_TAG: &str = "human-request/";
 
 /// Maximum retry attempts before a batch is dead-lettered.
 pub(crate) const MAX_RETRIES: u32 = 10;
@@ -139,6 +350,10 @@ pub struct FlushBatch {
 ///     else: push_front with original received_at, set exponential backoff retry_after with jitter
 /// ```
 pub struct EventQueue {
+    recovery: Option<crate::recovery::RecoveryInbox>,
+    recovery_in_flight: HashMap<Uuid, HashSet<String>>,
+    reply_channels: HashSet<Uuid>,
+    deferred_replies: VecDeque<(Instant, QueuedEvent)>,
     queues: HashMap<Uuid, VecDeque<QueuedEvent>>,
     in_flight_channels: HashSet<Uuid>,
     /// Per-channel deadline for auto-expiring stuck in-flight entries.
@@ -182,6 +397,10 @@ impl EventQueue {
     /// derive the deadline from the configured `max_turn_duration`.
     pub fn new(dedup_mode: DedupMode) -> Self {
         Self {
+            recovery: None,
+            recovery_in_flight: HashMap::new(),
+            reply_channels: HashSet::new(),
+            deferred_replies: VecDeque::new(),
             queues: HashMap::new(),
             in_flight_channels: HashSet::new(),
             in_flight_deadlines: HashMap::new(),
@@ -202,6 +421,103 @@ impl EventQueue {
         self.in_flight_deadline =
             Duration::from_secs(max_turn_duration_secs + IN_FLIGHT_DEADLINE_BUFFER_SECS);
         self
+    }
+
+    /// Attach the inbox only in the real harness; queue-only fixtures stay disk-free.
+    pub(crate) fn with_recovery(mut self, inbox: crate::recovery::RecoveryInbox) -> Self {
+        self.recovery = Some(inbox);
+        self
+    }
+
+    /// Process one human request per turn in channels requiring a receipt.
+    pub(crate) fn with_reply_channels(mut self, channels: HashSet<Uuid>) -> Self {
+        self.reply_channels = channels;
+        self
+    }
+
+    /// Return the receipt requirement for a single authenticated human input.
+    pub(crate) fn reply_check(&self, batch: &FlushBatch) -> Option<crate::delivery::ReplyCheck> {
+        let [input] = batch.events.as_slice() else {
+            return None;
+        };
+        if !self.reply_channels.contains(&batch.channel_id)
+            || !input.prompt_tag.starts_with(HUMAN_REQUEST_TAG)
+        {
+            return None;
+        }
+        let request = crate::delivery::ReplyRequirement::new(batch.channel_id, &input.event)?;
+        let phase = self
+            .recovery
+            .as_ref()?
+            .reply_phase(&input.event.id.to_hex());
+        Some(crate::delivery::ReplyCheck { request, phase })
+    }
+
+    /// Keep the request durable and retry publication without redoing its work.
+    pub(crate) fn defer_reply(
+        &mut self,
+        batch: FlushBatch,
+        phase: crate::delivery::ReplyPhase,
+    ) -> anyhow::Result<()> {
+        let [input] = batch.events.as_slice() else {
+            anyhow::bail!("invalid reply batch");
+        };
+        self.recovery
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("missing recovery inbox"))?
+            .set_reply_phase(&input.event.id.to_hex(), phase)?;
+        let retry_at = Instant::now() + Duration::from_secs(15);
+        self.deferred_replies.push_back((
+            retry_at,
+            QueuedEvent {
+                channel_id: batch.channel_id,
+                event: input.event.clone(),
+                received_at: retry_at,
+                prompt_tag: input.prompt_tag.clone(),
+                authorization_receipt: input.authorization_receipt.clone(),
+            },
+        ));
+        Ok(())
+    }
+
+    fn queue_due_replies(&mut self, now: Instant) {
+        while self
+            .deferred_replies
+            .front()
+            .is_some_and(|(due, _)| *due <= now)
+        {
+            if let Some((_, event)) = self.deferred_replies.pop_front() {
+                self.push(event);
+            }
+        }
+    }
+
+    /// Persist after current authorization and subscription checks, before dispatch.
+    pub(crate) fn record_request(
+        &mut self,
+        request: &crate::relay::BuzzEvent,
+    ) -> anyhow::Result<bool> {
+        if !matches!(self.dedup_mode, DedupMode::Queue) {
+            return Ok(true);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        self.recovery
+            .as_mut()
+            .map_or(Ok(true), |inbox| inbox.accept(request, now))
+    }
+
+    /// Completion never retires newer requests still waiting in this channel's queue.
+    pub(crate) fn complete_recovered_requests(&mut self, channel: Uuid) -> anyhow::Result<()> {
+        if let (Some(inbox), Some(ids)) = (
+            self.recovery.as_mut(),
+            self.recovery_in_flight.get(&channel),
+        ) {
+            inbox.complete(ids)?;
+        }
+        self.recovery_in_flight.remove(&channel);
+        Ok(())
     }
 
     /// Monotonically extend an existing in-flight deadline for `channel_id`.
@@ -244,14 +560,25 @@ impl EventQueue {
         let queue = self.queues.entry(event.channel_id).or_default();
         // Enforce per-channel depth cap: drop oldest to make room.
         if queue.len() >= MAX_PENDING_PER_CHANNEL {
-            queue.pop_front();
+            let oldest_routine = queue
+                .iter()
+                .position(|event| !event.prompt_tag.starts_with(HUMAN_REQUEST_TAG));
+            queue.remove(oldest_routine.unwrap_or(0));
             tracing::warn!(
                 channel_id = %event.channel_id,
                 limit = MAX_PENDING_PER_CHANNEL,
                 "queue depth cap reached — dropped oldest event"
             );
         }
-        queue.push_back(event);
+        if event.prompt_tag.starts_with(HUMAN_REQUEST_TAG) {
+            let position = queue
+                .iter()
+                .position(|queued| !queued.prompt_tag.starts_with(HUMAN_REQUEST_TAG))
+                .unwrap_or(queue.len());
+            queue.insert(position, event);
+        } else {
+            queue.push_back(event);
+        }
         true
     }
 
@@ -263,6 +590,7 @@ impl EventQueue {
     /// inserts into `in_flight_channels`, and returns the batch.
     pub fn flush_next(&mut self) -> Option<FlushBatch> {
         let now = Instant::now();
+        self.queue_due_replies(now);
 
         // Auto-expire any stuck in-flight entries that missed mark_complete.
         let expired: Vec<Uuid> = self
@@ -300,7 +628,14 @@ impl EventQueue {
                     && !self.in_flight_channels.contains(id)
                     && self.retry_after.get(id).is_none_or(|&t| t <= now)
             })
-            .min_by_key(|(_, q)| q.front().unwrap().received_at)
+            .min_by_key(|(_, q)| {
+                q.front().map(|event| {
+                    (
+                        !event.prompt_tag.starts_with(HUMAN_REQUEST_TAG),
+                        event.received_at,
+                    )
+                })
+            })
             .map(|(id, _)| *id);
 
         // Fallback: if no queued events are ready but a channel has cancelled
@@ -324,6 +659,13 @@ impl EventQueue {
                         self.in_flight_deadlines
                             .insert(id, now + self.in_flight_deadline);
                         self.in_flight_batch_sizes.insert(id, cancelled.len());
+                        self.recovery_in_flight.insert(
+                            id,
+                            cancelled
+                                .iter()
+                                .map(|event| event.event.id.to_hex())
+                                .collect(),
+                        );
                         return Some(FlushBatch {
                             channel_id: id,
                             events: cancelled,
@@ -338,7 +680,19 @@ impl EventQueue {
 
         // Drain up to MAX_BATCH_EVENTS; leave any remainder in the queue.
         let queue = self.queues.entry(channel_id).or_default();
-        let drain_count = MAX_BATCH_EVENTS.min(queue.len());
+        let priority_count = queue
+            .iter()
+            .take_while(|event| event.prompt_tag.starts_with(HUMAN_REQUEST_TAG))
+            .count();
+        let drain_count = if priority_count > 0 && self.reply_channels.contains(&channel_id) {
+            1
+        } else {
+            MAX_BATCH_EVENTS.min(if priority_count > 0 {
+                priority_count
+            } else {
+                queue.len()
+            })
+        };
         let mut events: Vec<BatchEvent> = queue
             .drain(..drain_count)
             .map(|qe| BatchEvent {
@@ -376,6 +730,14 @@ impl EventQueue {
             self.cancel_reasons.remove(&channel_id)
         };
 
+        self.recovery_in_flight.insert(
+            channel_id,
+            events
+                .iter()
+                .chain(&cancelled_events)
+                .map(|event| event.event.id.to_hex())
+                .collect(),
+        );
         Some(FlushBatch {
             channel_id,
             events,
@@ -395,6 +757,7 @@ impl EventQueue {
     ///
     /// Also cleans up any already-expired `retry_after` entry.
     pub fn mark_complete(&mut self, channel_id: Uuid) {
+        self.recovery_in_flight.remove(&channel_id);
         self.in_flight_channels.remove(&channel_id);
         self.in_flight_deadlines.remove(&channel_id);
         self.in_flight_batch_sizes.remove(&channel_id);
@@ -562,6 +925,7 @@ impl EventQueue {
     /// full `flush_next` call.
     pub fn has_flushable_work(&mut self) -> bool {
         let now = Instant::now();
+        self.queue_due_replies(now);
 
         // Auto-expire stuck in-flight entries (same logic as flush_next).
         let expired: Vec<Uuid> = self
@@ -630,7 +994,7 @@ impl EventQueue {
     /// Returns the event IDs of dropped events so the caller can clean up
     /// any reactions (👀) that were added at queue-push time.
     pub fn drain_channel(&mut self, channel_id: Uuid) -> Vec<String> {
-        let ids = self
+        let mut ids: Vec<String> = self
             .queues
             .remove(&channel_id)
             .map(|q| q.into_iter().map(|e| e.event.id.to_hex()).collect())
@@ -640,6 +1004,14 @@ impl EventQueue {
         self.cancelled_batches.remove(&channel_id);
         self.cancel_reasons.remove(&channel_id);
         self.withheld_native_steer.remove(&channel_id);
+        self.deferred_replies.retain(|(_, event)| {
+            if event.channel_id == channel_id {
+                ids.push(event.event.id.to_hex());
+                false
+            } else {
+                true
+            }
+        });
         // Preserve in_flight_channels AND in_flight_deadlines: the in-flight
         // task will eventually complete (calling mark_complete) or the deadline
         // will expire (auto-cleaning the channel). Removing deadlines without
@@ -748,6 +1120,14 @@ impl EventQueue {
     /// event has been "delivered" via the non-cancelling path and must not
     /// be redelivered via normal dispatch. Idempotent across both stores.
     pub fn remove_event(&mut self, channel_id: Uuid, event_id: &str) {
+        // A steer acknowledgement proves delivery to the current turn, not completion.
+        // Keep it recoverable until that turn succeeds.
+        if self.in_flight_channels.contains(&channel_id) {
+            self.recovery_in_flight
+                .entry(channel_id)
+                .or_default()
+                .insert(event_id.to_owned());
+        }
         if let Some(entries) = self.withheld_native_steer.get_mut(&channel_id) {
             entries.retain(|qe| qe.event.id.to_hex() != event_id);
             if entries.is_empty() {
