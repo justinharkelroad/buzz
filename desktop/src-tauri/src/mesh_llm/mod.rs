@@ -271,7 +271,7 @@ enum DesktopMeshHandle {
         task: tokio::task::JoinHandle<anyhow::Result<EmbeddedNodeHandle>>,
         queued_join_tokens: Vec<String>,
     },
-    Ready(EmbeddedNodeHandle),
+    Ready(Box<EmbeddedNodeHandle>),
     Failed(String),
 }
 
@@ -406,7 +406,7 @@ impl DesktopMeshRuntime {
                         .trust_policy(TrustPolicy::Allowlist)
                         .trust_owners(owners);
                 }
-                DesktopMeshHandle::Ready(start_embedded_node(builder.build()).await?)
+                DesktopMeshHandle::Ready(Box::new(start_embedded_node(builder.build()).await?))
             }
             MeshNodeMode::Client => {
                 let mut builder = EmbeddedMeshNodeConfig::builder()
@@ -514,7 +514,7 @@ impl DesktopMeshRuntime {
                         );
                     }
                 }
-                DesktopMeshHandle::Ready(ready)
+                DesktopMeshHandle::Ready(Box::new(ready))
             }
             Ok(Err(error)) => {
                 DesktopMeshHandle::Failed(format!("embedded mesh client startup failed: {error:#}"))
