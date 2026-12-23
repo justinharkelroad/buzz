@@ -38,7 +38,11 @@ mod transport_policy;
 use transport_policy::iroh_relay_mode_from;
 use transport_policy::{iroh_relay_mode, validate_advertised_endpoint, IrohRelayMode};
 
-use mesh_llm_sdk::{client, serve, EmbeddedNodeHandle, MeshDiscoveryMode, TrustPolicy};
+use mesh_llm_host_runtime::sdk::{
+    start_embedded_node, EmbeddedMeshDiscoveryMode as MeshDiscoveryMode, EmbeddedMeshNodeConfig,
+    EmbeddedMeshNodeHandle as EmbeddedNodeHandle, EmbeddedMeshNodeStatus,
+    EmbeddedTrustPolicy as TrustPolicy,
+};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -312,7 +316,7 @@ pub const MESH_WORKER_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Pre-download the model (with byte progress through the output sink)
 /// before the node starts. Without this the download happens *inside*
-/// `serve::start()` where the UI can only show a frozen "starting…" state.
+/// `start_embedded_node()` where the UI can only show a frozen "starting…" state.
 /// Already-installed models return immediately from the cache scan.
 async fn model_is_installed(model: &str) -> bool {
     let model_owned = model.replace("@main", "");
@@ -347,7 +351,7 @@ impl DesktopMeshRuntime {
         let model_name = model_id.clone();
         // Serve mode downloads weights before the node starts so byte
         // progress reaches the UI through the output sink; inside
-        // serve::start() the download is invisible.
+        // start_embedded_node() the download is invisible.
         if request.mode == MeshNodeMode::Serve {
             if let Some(model) = model_id.as_deref() {
                 ensure_model_downloaded(model).await?;
@@ -360,7 +364,8 @@ impl DesktopMeshRuntime {
                 let model = model_id
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("modelId is required for serve mode"))?;
-                let mut builder = serve::EmbeddedServeConfig::builder()
+                let mut builder = EmbeddedMeshNodeConfig::builder()
+                    .serve()
                     .model(model)
                     .api_port(api_port)
                     .console_port(console_port)
@@ -401,10 +406,11 @@ impl DesktopMeshRuntime {
                         .trust_policy(TrustPolicy::Allowlist)
                         .trust_owners(owners);
                 }
-                DesktopMeshHandle::Ready(serve::start(builder.build()).await?)
+                DesktopMeshHandle::Ready(start_embedded_node(builder.build()).await?)
             }
             MeshNodeMode::Client => {
-                let mut builder = client::EmbeddedClientConfig::builder()
+                let mut builder = EmbeddedMeshNodeConfig::builder()
+                    .client()
                     .api_port(api_port)
                     .console_port(console_port)
                     // Same no-leak invariants as serve mode above.
@@ -438,7 +444,7 @@ impl DesktopMeshRuntime {
                 }
                 let config = builder.build();
                 DesktopMeshHandle::Starting {
-                    task: tokio::spawn(async move { client::start(config).await }),
+                    task: tokio::spawn(async move { start_embedded_node(config).await }),
                     queued_join_tokens: Vec::new(),
                 }
             }
@@ -663,10 +669,7 @@ impl DesktopMeshRuntime {
         Ok(models_from_status_payload(Some(&status.payload)))
     }
 
-    fn status_from_sdk(
-        &self,
-        status: mesh_llm_sdk::EmbeddedNodeStatus,
-    ) -> anyhow::Result<MeshNodeStatus> {
+    fn status_from_sdk(&self, status: EmbeddedMeshNodeStatus) -> anyhow::Result<MeshNodeStatus> {
         let health = health_from_payload(&status.payload);
         let state = node_state_from_payload(self.mode, &health, &status.payload);
         let endpoint_id = endpoint_id_from_status(&status.payload, status.invite_token.as_deref());

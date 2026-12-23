@@ -13,6 +13,7 @@ use crate::naming::AgentIdentity;
 use crate::observe::{referenced_secret, secret_is_ours};
 use chrono::{DateTime, Utc};
 use k8s_openapi::api::core::v1::{Pod, Secret};
+use k8s_openapi::jiff::Timestamp;
 
 /// The deploy operation deadline (spec §Deploy: `timeout: 600s`).
 pub const OPERATION_DEADLINE_SECS: i64 = 600;
@@ -90,7 +91,7 @@ pub fn plan(
     };
 
     // Orphan sweep: only with a server clock.
-    if let Some(now) = now {
+    if let Some(now) = now.and_then(api_timestamp) {
         for secret in secrets {
             if !secret_is_ours(secret, identity) {
                 continue;
@@ -105,13 +106,18 @@ pub fn plan(
                 // No server-assigned timestamp means no age proof. Skip.
                 continue;
             };
-            if (now - created.0).num_seconds() >= ORPHAN_SECRET_MIN_AGE_SECS {
+            if now.duration_since(created.0).as_secs() >= ORPHAN_SECRET_MIN_AGE_SECS {
                 plan.secrets.push(name.to_string());
             }
         }
     }
 
     plan
+}
+
+// HTTP Date is parsed with chrono. Kubernetes resource timestamps use jiff.
+fn api_timestamp(time: DateTime<Utc>) -> Option<Timestamp> {
+    Timestamp::new(time.timestamp(), time.timestamp_subsec_nanos() as i32).ok()
 }
 
 #[cfg(test)]
@@ -176,7 +182,10 @@ mod tests {
                     .into_iter()
                     .collect::<BTreeMap<_, _>>(),
                 ),
-                creation_timestamp: Some(Time(now - chrono::Duration::seconds(age_secs))),
+                creation_timestamp: Some(Time(
+                    api_timestamp(now - chrono::Duration::seconds(age_secs))
+                        .expect("valid test time"),
+                )),
                 ..Default::default()
             },
             ..Default::default()

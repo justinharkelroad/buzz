@@ -1,5 +1,11 @@
 [advisories]
 ignore = [
+    # These entries cover maintenance status only. Vulnerability advisories
+    # for the same packages remain subject to the normal policy.
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4 is required by SQLx, the scheduler and MeshLLM. No maintained compatible release is available; remove on their date/time migration." },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant is transitive through the Linux keyring ZBus 5 backend. Remove when its maintained dependency moves to ZBus 6." },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names is transitive through the Linux keyring ZBus 5 backend. Remove when its maintained dependency moves to ZBus 6." },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is transitive through the Linux keyring ZBus 5 backend. Remove when its maintained dependency moves to ZBus 6." },
     # instant 0.1.13 — unmaintained crate. Transitive dep: nostr → instant.
     # Will be resolved when nostr crate updates its dependencies.
     { id = "RUSTSEC-2024-0384", reason = "transitive dep via nostr; no upstream fix available" },

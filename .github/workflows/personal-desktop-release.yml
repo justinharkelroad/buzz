@@ -1086,20 +1086,20 @@ jobs:
             -p git-credential-nostr -p buzz-cli
           ./scripts/bundle-sidecars.sh "$DESKTOP_TARGET"
 
-      - name: Validate and build locked mesh native libraries
+      - name: Validate the locked MeshLLM host source
         if: inputs.target == 'aarch64-apple-darwin'
         env:
           BASH_ENV: ""
           ENV: ""
           EXPECTED_MESH_REMOTE: https://github.com/Mesh-LLM/mesh-llm.git
-          EXPECTED_MESH_REV: e60b2fe43aa05271569fbeff2a457133aef456a1
-          EXPECTED_MESH_TAG: v0.74.0
-          EXPECTED_MESH_VERSION: 0.74.0
+          EXPECTED_MESH_REV: ad237997506ee31297749f656483ab0c14fd093f
+          EXPECTED_MESH_TAG: v0.81.0
+          EXPECTED_MESH_VERSION: 0.81.0
         run: |
           set -euo pipefail
           [[ "$EXPECTED_MESH_REMOTE" == "https://github.com/Mesh-LLM/mesh-llm.git" ]]
-          [[ "$EXPECTED_MESH_TAG" == "v0.74.0" ]]
-          [[ "$EXPECTED_MESH_VERSION" == "0.74.0" ]]
+          [[ "$EXPECTED_MESH_TAG" == "v0.81.0" ]]
+          [[ "$EXPECTED_MESH_VERSION" == "0.81.0" ]]
           [[ "$EXPECTED_MESH_REV" =~ ^[0-9a-f]{40}$ ]]
           export EXPECTED_MESH_SOURCE="git+${EXPECTED_MESH_REMOTE}?tag=${EXPECTED_MESH_TAG}#${EXPECTED_MESH_REV}"
           python3 <<'PY'
@@ -1215,17 +1215,6 @@ jobs:
           esac
           [[ -e "$mesh_root/.git" && ! -L "$mesh_root/.git" ]]
 
-          verify_mesh_script() {
-            script_path=$1
-            [[ -f "$mesh_root/$script_path" && ! -L "$mesh_root/$script_path" && -x "$mesh_root/$script_path" ]]
-            tree_entry=$(GIT_NO_REPLACE_OBJECTS=1 git -C "$mesh_root" ls-tree "$EXPECTED_MESH_REV" -- "$script_path")
-            tree_mode=$(printf '%s\n' "$tree_entry" | awk '{print $1}')
-            tree_type=$(printf '%s\n' "$tree_entry" | awk '{print $2}')
-            [[ "$tree_mode" == 100755 && "$tree_type" == blob ]]
-            expected_blob=$(GIT_NO_REPLACE_OBJECTS=1 git -C "$mesh_root" rev-parse "$EXPECTED_MESH_REV:$script_path")
-            actual_blob=$(GIT_NO_REPLACE_OBJECTS=1 git -C "$mesh_root" hash-object --no-filters "$mesh_root/$script_path")
-            [[ "$actual_blob" == "$expected_blob" ]]
-          }
           verify_mesh_identity() {
             [[ "$(GIT_NO_REPLACE_OBJECTS=1 git -C "$mesh_root" rev-parse --verify 'HEAD^{commit}')" == "$EXPECTED_MESH_REV" ]]
             GIT_NO_REPLACE_OBJECTS=1 git -C "$mesh_root" cat-file -e "${EXPECTED_MESH_REV}^{commit}"
@@ -1239,18 +1228,10 @@ jobs:
             if [[ -e "$mesh_root/.cargo-ok" || -L "$mesh_root/.cargo-ok" ]]; then
               [[ -f "$mesh_root/.cargo-ok" && ! -L "$mesh_root/.cargo-ok" ]]
             fi
-            verify_mesh_script scripts/prepare-llama.sh
-            verify_mesh_script scripts/build-llama.sh
           }
           verify_mesh_identity
-          export LLAMA_STAGE_BACKEND=metal
-          export LLAMA_STAGE_BUILD_DIR="$GITHUB_WORKSPACE/.cache/mesh-llama/build-stage-abi-metal"
-          export CMAKE_OSX_DEPLOYMENT_TARGET=10.15
-          /bin/bash "$mesh_root/scripts/prepare-llama.sh" pinned
-          [[ "$(GIT_NO_REPLACE_OBJECTS=1 git -C "$mesh_root" rev-parse --verify 'HEAD^{commit}')" == "$EXPECTED_MESH_REV" ]]
-          verify_mesh_script scripts/prepare-llama.sh
-          verify_mesh_script scripts/build-llama.sh
-          /bin/bash "$mesh_root/scripts/build-llama.sh" -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15
+          # MeshLLM now links a dynamic host. Skippy is validated by the
+          # upstream runtime resolver when optional mesh serving is enabled.
 
       - name: Build unsigned staging binary and unpacked app
         env:
@@ -1263,12 +1244,9 @@ jobs:
           BUZZ_RELAY_URL: ${{ steps.build-contract.outputs.relay_wss }}
           CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-          LLAMA_STAGE_BACKEND: metal
-          LLAMA_STAGE_BUILD_DIR: ${{ github.workspace }}/.cache/mesh-llama/build-stage-abi-metal
           MACOSX_DEPLOYMENT_TARGET: "10.15"
           DESKTOP_TARGET: ${{ steps.build-contract.outputs.target }}
           ENV: ""
-          SKIPPY_LLAMA_AUTO_BUILD: "0"
           VITE_BUZZ_BUILD_CHANNEL: ${{ steps.build-contract.outputs.source_build_channel }}
           VITE_BUZZ_DEEP_LINK_SCHEME: ${{ steps.build-contract.outputs.deep_link_scheme }}
         run: |
@@ -1339,12 +1317,9 @@ jobs:
           BUZZ_RELAY_URL: ${{ steps.build-contract.outputs.relay_wss }}
           CMAKE_OSX_DEPLOYMENT_TARGET: "10.15"
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-          LLAMA_STAGE_BACKEND: metal
-          LLAMA_STAGE_BUILD_DIR: ${{ github.workspace }}/.cache/mesh-llama/build-stage-abi-metal
           MACOSX_DEPLOYMENT_TARGET: "10.15"
           DESKTOP_TARGET: ${{ steps.build-contract.outputs.target }}
           ENV: ""
-          SKIPPY_LLAMA_AUTO_BUILD: "0"
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
           UNPACKED_APP: ${{ steps.unpacked-app.outputs.app }}
           UNPACKED_SNAPSHOT: ${{ steps.unpacked-app.outputs.snapshot }}
